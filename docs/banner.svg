@@ -63,8 +63,9 @@
 <circle cx="262" cy="82" r="0.8" fill="#cbd5e1" opacity="0.4"/>
 <text x="64" y="168" font-family="'Segoe UI',system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="66" font-weight="700" fill="#f1f5f9">Cosmos</text>
 <text x="64" y="238" font-family="'Segoe UI',system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="66" font-weight="700" fill="#38bdf8">MIDI Kontrol</text>
-<text x="66" y="286" font-family="'Segoe UI',system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="21" fill="#94a3b8">A Korg nanoKONTROL2 as the engineering</text>
+<text x="66" y="286" font-family="'Segoe UI',system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="21" fill="#94a3b8">A MIDI controller as the engineering</text>
 <text x="66" y="314" font-family="'Segoe UI',system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="21" fill="#94a3b8">console for Artemis Cosmos</text>
+<text x="66" y="352" font-family="'Segoe UI',system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="16" fill="#64748b">Korg nanoKONTROL2  ·  Peavey StudioMix (motorised)</text>
 <rect x="520" y="40" width="712" height="345" rx="18" fill="#0f172a" stroke="#1e293b" stroke-width="2"/>
 <circle cx="573" cy="88" r="21" fill="#1e293b" stroke="#38bdf8" stroke-width="3"/>
 <line x1="573" y1="88" x2="584" y2="74" stroke="#e2e8f0" stroke-width="3" stroke-linecap="round"/>

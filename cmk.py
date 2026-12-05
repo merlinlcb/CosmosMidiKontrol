@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Cosmos MIDI Kontrol: a Korg nanoKONTROL2 as an engineering console for Artemis Cosmos.
+"""Cosmos MIDI Kontrol: a MIDI controller as an engineering console for Artemis Cosmos.
+
+Supports the Korg nanoKONTROL2 (below) and the Peavey StudioMix, whose motorised faders
+follow the game (see the StudioMix class).
 
 A rebuild of davr's ArtemisMidiKontrol (2013, for Artemis 2.x). That one clicked the mouse
 at fixed screen coordinates and screen-scraped heat bars. Cosmos has its own OSC listener
@@ -30,7 +33,7 @@ import struct
 import sys
 import time
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 # --- nanoKONTROL2 (CC mode) --------------------------------------------------------------
 
@@ -169,28 +172,39 @@ class Bridge:
         self._learning = False
         self._pending = []
 
-    # -- MIDI in -> OSC out
+    # -- controller actions -> OSC out. Each returns the OSC messages to send.
+
+    def set_power(self, col, fraction):
+        """Fader `col` (0-based) at `fraction` (0..1) of its travel."""
+        if not 0 <= col < len(self.controls):
+            return []
+        name = self.controls[col]
+        level = round(max(0.0, min(1.0, fraction)) * self.power_max, 3)
+        self.power[name] = level        # what the game will echo back; motors compare to it
+        return [(f"/eng/power/{name}", [level])]
+
+    def set_coolant(self, sysi, amount):
+        if not 0 <= sysi < SYSTEMS:
+            return []
+        amount = max(0, min(self.coolant_max, int(amount)))
+        self.coolant[sysi] = amount
+        return [(f"/eng/coolant/{sysi}", [amount])]
+
+    def step_coolant(self, col, step):
+        """One more (+1) or less (-1) coolant for the system fader `col` powers."""
+        sysi = system_of(self.controls[col]) if 0 <= col < len(self.controls) else None
+        if sysi is None:
+            return []
+        return self.set_coolant(sysi, self.coolant[sysi] + step)
 
     def midi(self, cc, value):
-        """One control change from the controller. Returns OSC messages to send."""
+        """One nanoKONTROL2 control change. Returns OSC messages to send."""
         if FADER <= cc < FADER + COLUMNS:
-            col = cc - FADER
-            if col < len(self.controls):
-                level = round(value / 127.0 * self.power_max, 3)
-                return [(f"/eng/power/{self.controls[col]}", [level])]
-        elif KNOB <= cc < KNOB + SYSTEMS:
-            sysi = cc - KNOB
-            amount = int(round(value / 127.0 * self.coolant_max))
-            self.coolant[sysi] = amount
-            return [(f"/eng/coolant/{sysi}", [amount])]
-        elif value >= 64 and (SOLO <= cc < SOLO + COLUMNS or REC <= cc < REC + COLUMNS):
-            col = cc & 0x0F
-            sysi = system_of(self.controls[col]) if col < len(self.controls) else None
-            if sysi is not None:
-                step = 1 if cc < MUTE else -1
-                amount = max(0, min(self.coolant_max, self.coolant[sysi] + step))
-                self.coolant[sysi] = amount
-                return [(f"/eng/coolant/{sysi}", [amount])]
+            return self.set_power(cc - FADER, value / 127.0)
+        if KNOB <= cc < KNOB + SYSTEMS:
+            return self.set_coolant(cc - KNOB, round(value / 127.0 * self.coolant_max))
+        if value >= 64 and (SOLO <= cc < SOLO + COLUMNS or REC <= cc < REC + COLUMNS):
+            return self.step_coolant(cc & 0x0F, 1 if cc < MUTE else -1)
         return []
 
     # -- OSC in (game state)
@@ -239,6 +253,226 @@ class Bridge:
             out[MUTE + col] = bar >= 2
             out[SOLO + col] = bar >= 3
         return out
+
+
+# --- controllers -----------------------------------------------------------------------
+#
+# A controller profile turns the raw MIDI from one kind of hardware into Bridge actions,
+# and turns game state into MIDI for that hardware (LEDs, or motorised faders).
+#
+#   handle_batch(bridge, messages, now) -> OSC messages to send to the game
+#   output(bridge, now)                 -> MIDI messages to send to the controller
+#   shutdown()                          -> MIDI messages to send on exit
+
+
+class NanoKontrol2:
+    """Korg nanoKONTROL2 in CC mode: faders, knobs, S/R buttons, S/M/R heat LEDs."""
+    name = "nanoKONTROL2"
+    default_device = "nanoKONTROL2"
+    default_channel = 0
+
+    def __init__(self, channel=None, monitor=False):
+        self.channel = self.default_channel if channel is None else channel
+        self.monitor = monitor
+        self.lit = {}
+
+    def handle_batch(self, bridge, messages, now):
+        out, latest = [], {}
+        for data in messages:
+            if self.monitor:
+                print("  MIDI " + " ".join(f"{b:02X}" for b in data))
+            if len(data) != 3 or data[0] & 0xF0 != 0xB0:
+                continue
+            cc, value = data[1], data[2]
+            if value >= 64 and (SOLO <= cc < SOLO + COLUMNS or REC <= cc < REC + COLUMNS):
+                out += bridge.midi(cc, value)       # every press counts
+            else:
+                latest[cc] = value                  # a swept fader: only the last value matters
+        for cc, value in latest.items():
+            out += bridge.midi(cc, value)
+        return out
+
+    def output(self, bridge, now):
+        msgs = []
+        for cc, on in bridge.leds(now).items():
+            if self.lit.get(cc) != on:
+                self.lit[cc] = on
+                msgs.append([0xB0 | self.channel, cc, 127 if on else 0])
+        return msgs
+
+    def shutdown(self):
+        msgs = [[0xB0 | self.channel, cc, 0] for cc, on in self.lit.items() if on]
+        self.lit = {cc: False for cc in self.lit}
+        return msgs
+
+
+class NrpnDecoder:
+    """Reassembles NRPN messages (CC 99, 98, 6, 38) into (channel, parameter, value).
+
+    The value is 14-bit when a data-entry LSB (CC 38) follows the MSB (CC 6). A CC 6 with
+    no CC 38 after it is treated as 7-bit (MSB << 7) once something else arrives or
+    `flush` finds it older than `max_age` seconds.
+    """
+
+    def __init__(self, max_age=0.02):
+        self.max_age = max_age
+        self.state = {}
+
+    def _flush_one(self, ch, s, out):
+        if s["pending"] is not None:
+            param, msb, _t = s["pending"]
+            out.append((ch, param, msb << 7))
+            s["pending"] = None
+
+    def feed(self, data, now):
+        out = []
+        if len(data) != 3 or data[0] & 0xF0 != 0xB0:
+            return out
+        ch, cc, v = data[0] & 0x0F, data[1], data[2]
+        s = self.state.setdefault(ch, {"msb": None, "lsb": None, "pending": None})
+        if cc in (99, 98, 6):
+            self._flush_one(ch, s, out)
+        if cc == 99:
+            s["msb"] = v
+        elif cc == 98:
+            s["lsb"] = v
+        elif cc == 6 and s["msb"] is not None and s["lsb"] is not None:
+            s["pending"] = ((s["msb"] << 7) | s["lsb"], v, now)
+        elif cc == 38 and s["pending"] is not None:
+            param, msb, _t = s["pending"]
+            out.append((ch, param, (msb << 7) | v))
+            s["pending"] = None
+        return out
+
+    def flush(self, now):
+        out = []
+        for ch, s in self.state.items():
+            if s["pending"] is not None and now - s["pending"][2] >= self.max_age:
+                self._flush_one(ch, s, out)
+        return out
+
+
+def nrpn_messages(channel, param, value):
+    """The four CCs that set NRPN `param` to the 14-bit `value`."""
+    st = 0xB0 | channel
+    value = max(0, min(16383, int(value)))
+    return [[st, 99, (param >> 7) & 0x7F], [st, 98, param & 0x7F],
+            [st, 6, (value >> 7) & 0x7F], [st, 38, value & 0x7F]]
+
+
+def _relative(value):
+    """A 14-bit two's-complement step: 1 -> +1, 16383 -> -1."""
+    return value - 16384 if value >= 8192 else value
+
+
+class StudioMix:
+    """Peavey StudioMix: nine motorised faders, buttons and endless encoders, all as NRPNs
+    on MIDI channel 16 (0-based 15).
+
+    Numbers from the community's reverse engineering (Art Hunkins' StudioMix.txt, and a
+    Bome forum thread where sending a fader's own NRPN back to the StudioMix moved it):
+
+        faders 1-8      NRPN 3500-3507, absolute, 0..~16000
+        master fader    NRPN 4503
+        channel buttons NRPN 2500-2507   press = 1, release = 16383 (-1)
+        master button   NRPN 4502
+        encoders        not published - find them with --monitor, then set
+                        coolant_encoders in cmk.ini
+
+    Layout:
+        fader 1-8               power to control 1-8; the motor follows the game, so a
+                                slider dragged on the engineering screen moves the fader
+        channel button 1-8      +1 coolant to that fader's system
+        master button + channel -1 coolant to that fader's system
+        coolant_encoders        4 encoders (when configured): coolant on system 0-3
+
+    While a fader is being moved by hand, motor moves for it are held off for `holdoff`
+    seconds, so the motor never fights the hand and the game's echo of older values
+    cannot pull the fader back.
+    """
+    name = "StudioMix"
+    default_device = None           # it sits behind a MIDI interface; any name will do
+    default_channel = 15
+    FADER = 3500
+    MASTER_FADER = 4503
+    CHANNEL_BUTTON = 2500
+    MASTER_BUTTON = 4502
+
+    def __init__(self, channel=None, fader_max=16000, coolant_encoders=None, holdoff=1.0,
+                 monitor=False):
+        self.channel = self.default_channel if channel is None else channel
+        self.fader_max = int(fader_max)
+        self.encoders = list(coolant_encoders or [])[:SYSTEMS]
+        self.holdoff = float(holdoff)
+        self.monitor = monitor
+        self.tolerance = max(1, self.fader_max // 200)      # half a percent of travel
+        self.decoder = NrpnDecoder()
+        self.motor = {}         # col -> where we believe the fader is (raw units)
+        self.touched = {}       # col -> last time a hand moved it
+        self.sent = {}          # col -> (raw, time) of the last motor command
+        self.master_held = False
+
+    def handle_batch(self, bridge, messages, now):
+        nrpns = []
+        for data in messages:
+            nrpns += self.decoder.feed(data, now)
+        nrpns += self.decoder.flush(now)
+        out, latest = [], {}
+        for ch, param, value in nrpns:
+            if self.monitor:
+                print(f"  NRPN {param} = {value}  (channel {ch + 1})")
+            if ch != self.channel:
+                continue
+            if self.FADER <= param < self.FADER + COLUMNS:
+                col = param - self.FADER
+                sent = self.sent.get(col)
+                if sent and now - sent[1] < 0.5 and abs(value - sent[0]) <= self.tolerance:
+                    continue            # the fader reporting its own motor move
+                self.motor[col] = value
+                self.touched[col] = now
+                latest[col] = value
+            elif param == self.MASTER_BUTTON:
+                self.master_held = value == 1
+            elif self.CHANNEL_BUTTON <= param < self.CHANNEL_BUTTON + COLUMNS and value == 1:
+                out += bridge.step_coolant(param - self.CHANNEL_BUTTON, -1 if self.master_held else 1)
+            elif param in self.encoders:
+                sysi = self.encoders.index(param)
+                out += bridge.set_coolant(sysi, bridge.coolant[sysi] + _relative(value))
+        for col, value in latest.items():
+            out += bridge.set_power(col, value / self.fader_max)
+        return out
+
+    def output(self, bridge, now):
+        msgs = []
+        for col, name in enumerate(bridge.controls[:COLUMNS]):
+            if name not in bridge.power:
+                continue
+            if now - self.touched.get(col, -1e9) < self.holdoff:
+                continue
+            frac = max(0.0, min(1.0, bridge.power[name] / bridge.power_max))
+            target = round(frac * self.fader_max)
+            current = self.motor.get(col)
+            if current is not None and abs(current - target) <= self.tolerance:
+                continue
+            msgs += nrpn_messages(self.channel, self.FADER + col, target)
+            self.motor[col] = target
+            self.sent[col] = (target, now)
+        return msgs
+
+    def shutdown(self):
+        return []                   # faders stay where they are
+
+
+CONTROLLERS = {"nanokontrol2": NanoKontrol2, "studiomix": StudioMix}
+
+
+def make_controller(args):
+    kind = (args.controller or "nanokontrol2").lower()
+    if kind == "studiomix":
+        encoders = [int(x) for x in str(args.coolant_encoders or "").replace(" ", "").split(",") if x]
+        return StudioMix(channel=args.channel, fader_max=args.fader_max,
+                         coolant_encoders=encoders, monitor=args.monitor)
+    return NanoKontrol2(channel=args.channel, monitor=args.monitor)
 
 
 # --- the network side -----------------------------------------------------------------
@@ -325,42 +559,58 @@ def list_ports():
             print(f"  {i}: {name}")
 
 
+_GENERIC_PORTS = ("through", "wavetable", "rtmidi", "microsoft gs")
+
+
+def _pick_port(midi, want):
+    """A port by number or name; with no name, the first port that isn't a built-in one."""
+    if want:
+        return _find_port(midi, want)
+    for i, name in enumerate(midi.get_ports()):
+        if not any(g in name.lower() for g in _GENERIC_PORTS):
+            return i
+    return None
+
+
 def run(args):
     rtmidi = _rtmidi()
+    controller = make_controller(args)
+    device = args.device or controller.default_device
     midi_in, midi_out = rtmidi.MidiIn(), rtmidi.MidiOut()
-    pin = _find_port(midi_in, args.midi_in or args.device)
+    pin = _pick_port(midi_in, args.midi_in or device)
     if pin is None:
         list_ports()
-        sys.exit(f"No MIDI input matching {args.midi_in or args.device!r}. "
-                 "Use --device or --midi-in (see the list above).")
+        sys.exit(f"No MIDI input matching {args.midi_in or device or 'a controller'!r}. "
+                 "Set device, or midi_in and midi_out, in cmk.ini (see the list above).")
     midi_in.open_port(pin)
+    print(f"Controller: {controller.name}")
     print(f"MIDI in:  {midi_in.get_ports()[pin]}")
-    pout = _find_port(midi_out, args.midi_out or args.device)
+    pout = _pick_port(midi_out, args.midi_out or device)
     if pout is not None:
         midi_out.open_port(pout)
         print(f"MIDI out: {midi_out.get_ports()[pout]}")
     else:
-        print("MIDI out: none found - LEDs off")
+        print("MIDI out: none found - no LEDs or motors")
         midi_out = None
 
     bridge = Bridge(controls=args.controls.split(",") if args.controls else None,
                     power_max=args.power_max, coolant_max=args.coolant_max)
     link = Link(bridge, args.host, args.port, args.slot)
     print(f"Cosmos:   {args.host}:{args.port}" + (f" (ship slot {args.slot})" if args.slot else ""))
+    if args.monitor:
+        print("Monitor:  printing every control as it arrives - move one at a time")
 
-    lit = {}
     started = time.monotonic()
     warned = said_hello = False
     shown_controls = None
 
-    def set_led(cc, on):
-        if midi_out is not None and lit.get(cc) != on:
-            lit[cc] = on
-            midi_out.send_message([0xB0 | args.channel, cc, 127 if on else 0])
+    def send_midi(msgs):
+        if midi_out is not None:
+            for m in msgs:
+                midi_out.send_message(m)
 
     def all_off():
-        for cc in list(lit):
-            set_led(cc, False)
+        send_midi(controller.shutdown())
     _on_close.append(all_off)
 
     try:
@@ -368,29 +618,18 @@ def run(args):
             now = time.monotonic()
             link.poll(now, timeout=0.005)
 
-            # Drain the MIDI queue, keeping only the newest value per CC: a fader
-            # swept end to end sends ~100 messages and only the last one matters.
-            latest = {}
+            messages = []
             while True:
                 msg = midi_in.get_message()
                 if msg is None:
                     break
-                data = msg[0]
-                if len(data) == 3 and data[0] & 0xF0 == 0xB0:
-                    cc, value = data[1], data[2]
-                    if value >= 64 and (SOLO <= cc < SOLO + COLUMNS or REC <= cc < REC + COLUMNS):
-                        for address, a in bridge.midi(cc, value):   # every press counts
-                            link.send(address, *a)
-                    else:
-                        latest[cc] = value
-            for cc, value in latest.items():
-                for address, a in bridge.midi(cc, value):
-                    link.send(address, *a)
-                    if args.verbose:
-                        print(f"  {address} {a[0]}")
+                messages.append(msg[0])
+            for address, a in controller.handle_batch(bridge, messages, now):
+                link.send(address, *a)
+                if args.verbose:
+                    print(f"  {address} {a[0]}")
 
-            for cc, on in bridge.leds(now).items():
-                set_led(cc, on)
+            send_midi(controller.output(bridge, now))
 
             if bridge.connected and not said_hello:
                 said_hello = True
@@ -512,10 +751,19 @@ def _main(argv=None):
     p.add_argument("--host", default="127.0.0.1", help="the Cosmos server (default 127.0.0.1)")
     p.add_argument("--port", type=int, default=8000, help="the game's OSC port (default 8000)")
     p.add_argument("--slot", type=int, help="drive player ship slot N (default: the first ship)")
-    p.add_argument("--device", default="nanoKONTROL2", help="MIDI port name to look for (default nanoKONTROL2)")
+    p.add_argument("--controller", choices=sorted(CONTROLLERS), default="nanokontrol2",
+                   help="which controller (default nanokontrol2)")
+    p.add_argument("--device", help="MIDI port name to look for (default: nanoKONTROL2, or for "
+                                    "studiomix the first MIDI interface found)")
     p.add_argument("--midi-in", help="MIDI input port: number or name (overrides --device)")
     p.add_argument("--midi-out", help="MIDI output port for LEDs: number or name (overrides --device)")
-    p.add_argument("--channel", type=int, default=0, help="MIDI channel for LEDs, 0-15 (default 0)")
+    p.add_argument("--channel", type=int, help="MIDI channel, 0-15 (default 0 for nanoKONTROL2, "
+                                                "15 = channel 16 for StudioMix)")
+    p.add_argument("--fader-max", type=int, default=16000,
+                   help="StudioMix: raw value at the top of a fader (default 16000)")
+    p.add_argument("--coolant-encoders", help="StudioMix: NRPNs of four encoders for coolant on "
+                                              "systems 0-3, e.g. 3000,3001,3002,3003 (find them with --monitor)")
+    p.add_argument("--monitor", action="store_true", help="print every MIDI message from the controller")
     p.add_argument("--controls", help="pin fader order, e.g. beam,torp,impulse (default: ask the game)")
     p.add_argument("--power-max", type=float, default=3.0, help="fader top = this power (default 3.0 = 300%%)")
     p.add_argument("--coolant-max", type=int, default=8, help="knob top = this much coolant (default 8)")
@@ -531,7 +779,7 @@ def _main(argv=None):
     for key in [k for k in config if k not in dests or k in ("help", "version", "config")]:
         print(f"{known.config}: ignoring unknown setting {key!r}", file=sys.stderr)
         del config[key]
-    for flag in ("list", "verbose"):
+    for flag in ("list", "verbose", "monitor"):
         if flag in config:
             config[flag] = config[flag].lower() in ("1", "true", "yes", "on")
     p.set_defaults(**config)

@@ -125,7 +125,7 @@ class SettingsFile(unittest.TestCase):
     def test_commented_template_is_all_defaults(self):
         with open(os.path.join(os.path.dirname(__file__), "packaging", "cmk.ini"), encoding="utf-8") as f:
             a = self.args_for(f.read())
-        self.assertEqual((a.host, a.port, a.device, a.slot), ("127.0.0.1", 8000, "nanoKONTROL2", None))
+        self.assertEqual((a.host, a.port, a.device, a.slot, a.controller, a.channel), ("127.0.0.1", 8000, None, None, "nanokontrol2", None))
 
     def test_missing_file_is_fine(self):
         self.assertEqual(cmk.load_config(self.ini + ".nope"), {})
@@ -208,6 +208,130 @@ class AgainstTheGamesListener(unittest.TestCase):
             self.assertEqual(self.get(self.ship, "system_coolant_used", 2), 1)
         finally:
             link.close()
+
+    def test_studiomix_motor_follows_the_mouse(self):
+        bridge = cmk.Bridge()
+        sm = cmk.StudioMix()
+        link = cmk.Link(bridge, "127.0.0.1", self.PORT)
+        try:
+            # Fader 3 (IMPULSE) pushed by hand to the top: the game gets 300%.
+            for addr, args in sm.handle_batch(bridge, nrpn(3502, 16000), 10.0):
+                link.send(addr, *args)
+            self.pump(link)
+            self.assertAlmostEqual(self.get(self.ship, "eng_control_value", 2), 3.0, places=3)
+            synced = motor_moves(sm.output(bridge, 15.0))   # first sync: every other motor
+            self.assertNotIn(3502, synced)                  # ...but not the one at the top already
+            self.assertEqual(len(synced), 7)
+
+            # Someone drags IMPULSE to 50% with the mouse on the engineering screen.
+            self.ds.set("eng_control_value", 0.5, 2)
+            self.pump(link)
+            msgs = sm.output(bridge, 20.0)           # long after the hand let go
+            self.assertEqual(motor_moves(msgs), {3502: round(0.5 / 3.0 * 16000)})
+        finally:
+            link.close()
+
+
+# --- StudioMix -------------------------------------------------------------------------
+
+def nrpn(param, value, channel=15):
+    """The CCs a StudioMix sends for one control."""
+    return cmk.nrpn_messages(channel, param, value)
+
+
+def motor_moves(msgs):
+    """{nrpn: value} from a list of outgoing MIDI messages."""
+    dec, out = cmk.NrpnDecoder(), {}
+    for m in msgs:
+        for _ch, param, value in dec.feed(m, 0.0):
+            out[param] = value
+    return out
+
+
+class StudioMixLogic(unittest.TestCase):
+    def setUp(self):
+        self.b = cmk.Bridge()
+        self.sm = cmk.StudioMix()
+
+    def test_decoder_14_and_7_bit(self):
+        d = cmk.NrpnDecoder()
+        got = []
+        for m in nrpn(3500, 12345):
+            got += d.feed(m, 0.0)
+        self.assertEqual(got, [(15, 3500, 12345)])
+        # MSB only, then silence: becomes a 7-bit value once it is old enough
+        d.feed([0xBF, 99, 27], 1.0)
+        d.feed([0xBF, 98, 45], 1.0)
+        self.assertEqual(d.feed([0xBF, 6, 100], 1.0), [])
+        self.assertEqual(d.flush(1.001), [])
+        self.assertEqual(d.flush(1.05), [(15, 3501, 100 << 7)])
+
+    def test_fader_sets_power(self):
+        out = self.sm.handle_batch(self.b, nrpn(3500, 16000) + nrpn(3507, 8000), 0.0)
+        self.assertEqual(sorted(out), [("/eng/power/beam", [3.0]), ("/eng/power/rear_shield", [1.5])])
+
+    def test_swept_fader_sends_once(self):
+        msgs = [m for v in range(0, 16001, 1000) for m in nrpn(3501, v)]
+        self.assertEqual(self.sm.handle_batch(self.b, msgs, 0.0), [("/eng/power/torp", [3.0])])
+
+    def test_other_channels_ignored(self):
+        self.assertEqual(self.sm.handle_batch(self.b, nrpn(3500, 16000, channel=0), 0.0), [])
+
+    def test_motor_follows_game_but_not_while_touched(self):
+        self.sm.handle_batch(self.b, nrpn(3500, 16000), 0.0)        # hand moves fader 1
+        self.b.osc("/eng/power/beam", [1.0])                       # game says 100% (old echo)
+        self.assertEqual(self.sm.output(self.b, 0.5), [])           # still held off
+        moves = motor_moves(self.sm.output(self.b, 2.0))
+        self.assertEqual(moves, {3500: round(16000 / 3)})
+        self.assertEqual(self.sm.output(self.b, 2.1), [])           # already there
+
+    def test_motor_syncs_every_fader_at_start(self):
+        for name, v in zip(cmk.DEFAULT_CONTROLS, (1.0, 2.0, 0.0, 3.0, 1.0, 1.0, 1.0, 1.5)):
+            self.b.osc(f"/eng/power/{name}", [v])
+        moves = motor_moves(self.sm.output(self.b, 0.0))
+        self.assertEqual(len(moves), 8)
+        self.assertEqual(moves[3503], 16000)
+        self.assertEqual(moves[3502], 0)
+
+    def test_fader_reporting_its_own_motor_move_is_ignored(self):
+        self.b.osc("/eng/power/beam", [1.5])
+        self.sm.output(self.b, 0.0)                                 # motor to 8000
+        self.assertEqual(self.sm.handle_batch(self.b, nrpn(3500, 8000), 0.1), [])
+        # ...but a real hand move right after still goes through
+        self.assertEqual(self.sm.handle_batch(self.b, nrpn(3500, 12000), 0.2),
+                         [("/eng/power/beam", [2.25])])
+
+    def test_buttons_step_coolant(self):
+        self.b.osc("/eng/coolant/3", [2])
+        press, release = nrpn(2506, 1), nrpn(2506, 16383)          # column 7: front shield
+        self.assertEqual(self.sm.handle_batch(self.b, press + release, 0.0), [("/eng/coolant/3", [3])])
+        held = nrpn(4502, 1)
+        self.assertEqual(self.sm.handle_batch(self.b, held + press + release, 0.1), [("/eng/coolant/3", [2])])
+        self.sm.handle_batch(self.b, nrpn(4502, 16383), 0.2)        # master released
+        self.assertEqual(self.sm.handle_batch(self.b, press, 0.3), [("/eng/coolant/3", [3])])
+
+    def test_encoders_step_coolant_once_configured(self):
+        sm = cmk.StudioMix(coolant_encoders=[3000, 3001, 3002, 3003])
+        out = sm.handle_batch(self.b, nrpn(3001, 1) + nrpn(3001, 1) + nrpn(3001, 16383), 0.0)
+        self.assertEqual(out[-1], ("/eng/coolant/1", [1]))
+        self.assertEqual(cmk.StudioMix().handle_batch(self.b, nrpn(3001, 1), 0.0), [])
+
+    def test_ini_selects_studiomix(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            ini = os.path.join(d, "cmk.ini")
+            with open(ini, "w") as f:
+                f.write("[cmk]\ncontroller = studiomix\ncoolant_encoders = 1,2,3,4\nfader_max = 16383\n")
+            seen = {}
+            real = cmk.run
+            cmk.run = lambda a: seen.setdefault("c", cmk.make_controller(a))
+            try:
+                cmk._main(["--config", ini])
+            finally:
+                cmk.run = real
+        c = seen["c"]
+        self.assertIsInstance(c, cmk.StudioMix)
+        self.assertEqual((c.channel, c.encoders, c.fader_max), (15, [1, 2, 3, 4], 16383))
 
 
 if __name__ == "__main__":
