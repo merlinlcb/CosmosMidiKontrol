@@ -1,0 +1,112 @@
+# Tests on every push. On a version tag, also builds the Windows installer and portable
+# zip and publishes them as a GitHub release:
+#   git tag v1.0.0 && git push origin v1.0.0
+# Asset names are fixed, so .../releases/latest/download/<name> always works.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m unittest -v test_cmk
+
+  windows:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Tag matches cmk.__version__
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          $want = "v" + (python -c "import cmk; print(cmk.__version__)")
+          if ($env:GITHUB_REF_NAME -ne $want) { throw "tag $env:GITHUB_REF_NAME != cmk.__version__ $want" }
+
+      - name: Install build tools
+        run: python -m pip install "python-rtmidi>=1.5,<2" "pyinstaller>=6.10,<7" pillow
+
+      - name: Build the program
+        run: |
+          python packaging/make_icon.py
+          python -m PyInstaller --noconfirm --onedir --console --name CosmosMidiKontrol `
+            --icon build/icon.ico --hidden-import rtmidi cmk.py
+
+      - name: Smoke test
+        run: |
+          $exe = "dist\CosmosMidiKontrol\CosmosMidiKontrol.exe"
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "--version failed" }
+          & $exe --list
+          if ($LASTEXITCODE -ne 0) { throw "--list failed" }
+
+      - name: Portable zip
+        run: |
+          $stage = "dist\portable\CosmosMidiKontrol"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item -Recurse "dist\CosmosMidiKontrol\*" $stage
+          Copy-Item packaging\cmk.ini $stage
+          Copy-Item README.md "$stage\README.txt"
+          Copy-Item LICENSE "$stage\LICENSE.txt"
+          Compress-Archive -Path $stage -DestinationPath dist\CosmosMidiKontrol-Portable.zip
+
+      - name: Installer
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          $version = python -c "import cmk; print(cmk.__version__)"
+          & $iscc "/DAppVersion=$version" packaging\installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          $files = "CosmosMidiKontrol-Setup.exe", "CosmosMidiKontrol-Portable.zip"
+          $lines = foreach ($f in $files) { "{0}  {1}" -f (Get-FileHash -Algorithm SHA256 $f).Hash.ToLower(), $f }
+          $lines | Set-Content -Encoding ascii SHA256SUMS
+          Get-Content SHA256SUMS
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME `
+            dist/CosmosMidiKontrol-Setup.exe dist/CosmosMidiKontrol-Portable.zip dist/SHA256SUMS `
+            --title "Cosmos MIDI Kontrol $env:GITHUB_REF_NAME" --generate-notes
+
+      - name: Keep the build (manual runs)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: CosmosMidiKontrol-windows
+          path: |
+            dist/CosmosMidiKontrol-Setup.exe
+            dist/CosmosMidiKontrol-Portable.zip
+            dist/SHA256SUMS
